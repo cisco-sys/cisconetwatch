@@ -36,29 +36,39 @@ openssl rand -hex 32
 
 ---
 
-## C) Supabase — migración SNMP (05) + clave de cifrado
+## C) Supabase — migración SNMP (014) + clave en Vault
 
 **Orden obligatorio:** staging primero, luego producción. No ejecutar DDL a ciegas en prod.
 
-### C1. Clave de cifrado (una vez, guardar en vault)
+**Importante:** NO aplicar `20261103000005_encrypt_snmp_secrets.sql`. Queda reemplazada por `20261126000014_snmp_secrets_encrypted.sql` (clave en Vault, aislamiento por empresa, sin borrar columnas si falta la clave).
+
+### C1. Clave de cifrado en Supabase Vault (una vez)
+
+La clave **no** va en `ALTER DATABASE ... SET app.snmp_encryption_key` (visible para cualquier sesión). Debe vivir en Vault:
 
 ```sql
--- Genera fuera: openssl rand -hex 32
-ALTER DATABASE postgres SET app.snmp_encryption_key = 'PEGA_AQUI_CLAVE_MIN_32_CHARS';
+-- Genera y guarda el secreto en Vault (una sola vez)
+select vault.create_secret(
+  encode(extensions.gen_random_bytes(32), 'hex'),
+  'snmp_encryption_key',
+  'Clave de cifrado SNMP'
+);
 ```
 
-Verificar (nueva sesión SQL):
+Verificar:
 
 ```sql
-SELECT length(current_setting('app.snmp_encryption_key', true));
--- debe ser >= 16 (recomendado >= 32)
+select name, length(decrypted_secret) as key_len
+from vault.decrypted_secrets
+where name = 'snmp_encryption_key';
+-- key_len debe ser >= 32
 ```
 
 ### C2. Aplicar migración del repo
 
-Archivo: `supabase/migrations/20261103000005_encrypt_snmp_secrets.sql`
+Archivo: `supabase/migrations/20261126000014_snmp_secrets_encrypted.sql`
 
-En Supabase SQL Editor: pegar el contenido **completo** del archivo y ejecutar.
+En Supabase SQL Editor: pegar el contenido **completo** del archivo y ejecutar (o dejar que Claude / el pipeline de migraciones la aplique).
 
 Verificar funciones:
 
@@ -70,13 +80,15 @@ WHERE pronamespace = 'public'::regnamespace
     'upsert_snmp_config',
     'get_snmp_secrets_for_collector',
     'encrypt_snmp_secret',
-    'decrypt_snmp_secret'
+    'decrypt_snmp_secret',
+    'snmp_encryption_key'
   )
 ORDER BY 1;
--- deben aparecer las 5
+-- deben aparecer las 6
 ```
 
-**No reaplicar** migraciones 07, 09, 10, 11, 12, 13 si ya están en prod.
+**No reaplicar** migraciones 07, 09, 10, 11, 12, 13 si ya están en prod.  
+**No aplicar** la 05 (sustituida por la 014).
 
 ---
 
@@ -130,7 +142,7 @@ Programar `poll_inventory.py` cada 1–5 min (Task Scheduler).
 ## F) Backups
 
 - Supabase → Database → Backups / PITR (Pro+).
-- Guardar `app.snmp_encryption_key` y `COLLECTOR_API_KEY` en un vault aparte (no solo en Vercel).
+- Guardar el secreto Vault `snmp_encryption_key` y `COLLECTOR_API_KEY` en un vault aparte (no solo en Vercel). **No** uses `ALTER DATABASE` para la clave SNMP.
 
 ---
 
@@ -140,7 +152,7 @@ Marcar listo **solo** si:
 
 1. [ ] Deploy `main` = **Ready**
 2. [ ] Env A configuradas y redeploy hecho
-3. [ ] Migración 05 aplicada + encryption key verificada
+3. [ ] Secreto Vault `snmp_encryption_key` creado + migración **014** aplicada (no la 05)
 4. [ ] Login + roles OK
 5. [ ] Heartbeat 200/201 con org real
 6. [ ] Smoke E pasado
